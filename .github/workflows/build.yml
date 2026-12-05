@@ -88,17 +88,27 @@ env:
   GHCR_IMAGE: ghcr.io/${{ github.repository_owner }}/squid-proxy
 
 jobs:
-  # NEW: Check if base image (Alpine) has been updated
+  # Resolve the Alpine digest and Squid version, then decide whether to build
   check-base-image:
     runs-on: ubuntu-latest
     outputs:
-      should_build: ${{ steps.check-image.outputs.should_build || steps.default.outputs.should_build }}
-      update_reason: ${{ steps.check-image.outputs.update_reason || steps.default.outputs.update_reason }}
-      alpine_digest: ${{ steps.check-image.outputs.digest || steps.default.outputs.digest }}
+      should_build: ${{ steps.decide.outputs.should_build }}
+      update_reason: ${{ steps.decide.outputs.update_reason }}
+      alpine_digest: ${{ steps.check-image.outputs.digest }}
+      squid_version: ${{ steps.squid.outputs.version }}
     steps:
-      - name: Check Alpine Linux updates
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5.2.0
+
+      - name: Resolve Squid version
+        id: squid
+        run: |
+          VERSION=$(./scripts/resolve-squid-version.sh)
+          echo "Available Squid version: $VERSION"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve Alpine digest
         id: check-image
-        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.force_build == 'false' || inputs.update_digest == 'true'))
         run: |
           echo "🔍 Checking Alpine Linux for updates..."
           
@@ -130,57 +140,89 @@ jobs:
           
           echo "Current Alpine digest: $NEW_DIGEST"
           
-          # Validate digest format
+          # An empty digest means "unknown": it never triggers a build or an update
           if [[ ! "$NEW_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
             echo "⚠️ Warning: Retrieved digest format seems invalid: $NEW_DIGEST" >&2
-            echo "Skipping build due to digest retrieval error." >&2
-            echo "should_build=false" >> $GITHUB_OUTPUT
-            echo "update_reason=Failed to retrieve valid Alpine digest" >> $GITHUB_OUTPUT
-            exit 0
+            NEW_DIGEST=""
           fi
-          
-          # Get stored digest from GitHub Variables
-          STORED_DIGEST="${{ vars.ALPINE_DIGEST }}"
-          echo "Stored Alpine digest: $STORED_DIGEST"
-          
-          # Handle empty or missing stored digest
-          if [ -z "$STORED_DIGEST" ] || [ "$STORED_DIGEST" = " " ] || [ "$STORED_DIGEST" = "sha256:initial" ]; then
-            echo "🆕 No previous digest stored. This is the first run - build will proceed."
-            echo "should_build=true" >> $GITHUB_OUTPUT
-            echo "digest=$NEW_DIGEST" >> $GITHUB_OUTPUT
-            echo "update_reason=First run - initializing Alpine digest tracking" >> $GITHUB_OUTPUT
-          elif [ "$NEW_DIGEST" != "$STORED_DIGEST" ]; then
-            echo "✅ Alpine Linux has been updated! Build will proceed."
-            echo "should_build=true" >> $GITHUB_OUTPUT
-            echo "digest=$NEW_DIGEST" >> $GITHUB_OUTPUT
-            echo "update_reason=Alpine Linux base image updated (${STORED_DIGEST:0:12}... → ${NEW_DIGEST:0:12}...)" >> $GITHUB_OUTPUT
-          else
-            echo "ℹ️ No Alpine update detected. Skipping build."
-            echo "should_build=false" >> $GITHUB_OUTPUT
-            echo "update_reason=No Alpine updates detected" >> $GITHUB_OUTPUT
-          fi
-      
-      - name: Set default for non-scheduled runs
-        id: default
-        if: github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.force_build == 'true')
+          echo "digest=$NEW_DIGEST" >> "$GITHUB_OUTPUT"
+
+      - name: Decide whether to build
+        id: decide
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          FORCE_BUILD: ${{ inputs.force_build }}
+          NEW_DIGEST: ${{ steps.check-image.outputs.digest }}
+          STORED_DIGEST: ${{ vars.ALPINE_DIGEST }}
+          NEW_VERSION: ${{ steps.squid.outputs.version }}
+          STORED_VERSION: ${{ vars.SQUID_VERSION }}
         run: |
-          echo "should_build=true" >> $GITHUB_OUTPUT
-          echo "update_reason=Non-scheduled trigger" >> $GITHUB_OUTPUT
-          echo "digest=" >> $GITHUB_OUTPUT
+          REASONS=()
+          if [ "$EVENT_NAME" = "push" ] || [ "$EVENT_NAME" = "pull_request" ]; then
+            REASONS+=("Code changes")
+          elif [ "$FORCE_BUILD" = "true" ]; then
+            REASONS+=("Forced manual build")
+          else
+            if [ -n "$NEW_DIGEST" ] && [ "$NEW_DIGEST" != "$STORED_DIGEST" ]; then
+              REASONS+=("Alpine base image updated (${STORED_DIGEST:0:12}... → ${NEW_DIGEST:0:12}...)")
+            fi
+            if [ "$NEW_VERSION" != "$STORED_VERSION" ]; then
+              REASONS+=("Squid updated (${STORED_VERSION:-none} → ${NEW_VERSION})")
+            fi
+          fi
+
+          if [ ${#REASONS[@]} -gt 0 ]; then
+            SHOULD_BUILD=true
+            REASON=$(IFS=';'; echo "${REASONS[*]}")
+          else
+            SHOULD_BUILD=false
+            REASON="No Alpine or Squid updates detected"
+          fi
+
+          echo "$REASON"
+          echo "should_build=$SHOULD_BUILD" >> "$GITHUB_OUTPUT"
+          echo "update_reason=$REASON" >> "$GITHUB_OUTPUT"
+
+  # Verify the image works before anything is built for publishing (amd64 only)
+  smoke-test:
+    runs-on: ubuntu-latest
+    needs: [check-base-image]
+    if: needs.check-base-image.outputs.should_build == 'true'
+    env:
+      SQUID_VERSION: ${{ needs.check-base-image.outputs.squid_version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5.2.0
+
+      - name: Build image
+        run: docker build --pull --build-arg VERSION="$SQUID_VERSION" --tag squid-smoke .
+
+      - name: Run smoke test
+        run: |
+          docker run --rm --entrypoint squid squid-smoke -v | grep -F "Version ${SQUID_VERSION%-r*}"
+          docker run -d --name smoke -p 3128:3128 squid-smoke
+          for _ in $(seq 1 15); do
+            if curl -sSf --max-time 10 -x http://localhost:3128 http://example.com > /dev/null; then
+              echo "✅ Proxy request succeeded"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "❌ Proxy did not serve a request" >&2
+          docker logs smoke
+          exit 1
 
   print-tag:
     runs-on: ubuntu-latest
-    # Only run if it's not a scheduled run, OR if it's scheduled and base image updated
-    if: github.event_name != 'schedule' || needs.check-base-image.outputs.should_build == 'true'
     needs: [check-base-image]
     steps:
       - name: Print the purpose of run
+        env:
+          PURPOSE: ${{ inputs.tags }}
+          REASON: ${{ needs.check-base-image.outputs.update_reason }}
         run: |
-          if [ "${{ github.event_name }}" == "schedule" ]; then
-            echo "Purpose of Run: ${{ needs.check-base-image.outputs.update_reason }}"
-          else
-            echo "Purpose of Run: ${{ inputs.tags || 'Code changes or manual trigger' }}"
-          fi
+          echo "Purpose of Run: ${PURPOSE:-$REASON}"
+          echo "Build decision: $REASON"
 
   # Dummy SonarQube Analysis for Dependabot
   sonarqube-dummy:
@@ -237,20 +279,23 @@ jobs:
           fi
 
       - name: SonarQube Scan
-        uses: SonarSource/sonarqube-scan-action@59202af334b4ba7b5db01b701b8e79f8b3bef0f4 # v8.5.0
+        uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
           SONAR_HOST_URL: https://sonarcloud.io
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          args: ${{ steps.sonar-args.outputs.args }}
+          args: >
+            ${{ steps.sonar-args.outputs.args }}
+            -Dsonar.projectVersion=${{ needs.check-base-image.outputs.squid_version }}
         
   # Build images on x86 runner
   build-x86:
     runs-on: ubuntu-latest
-    # Only run if it's not a scheduled run, OR if it's scheduled and base image updated
-    if: github.event_name != 'schedule' || needs.check-base-image.outputs.should_build == 'true'
-    needs: [check-base-image]
+    if: needs.check-base-image.outputs.should_build == 'true'
+    needs: [check-base-image, smoke-test]
+    env:
+      SQUID_VERSION: ${{ needs.check-base-image.outputs.squid_version }}
     permissions:
       contents: read
       packages: write
@@ -267,16 +312,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5.2.0
         
-      - name: Set Environment
-        uses: c-py/action-dotenv-to-setenv@925b5d99a3f1e4bd7b4e9928be4e2491e29891d9 # v5
-        id: source-env
-        with:
-          env-file: env/.env
-          
-      - name: Echo Squid Version from env file
-        run: | 
-          echo ${{ steps.source-env.outputs.squid_version }} >> "$GITHUB_ENV"
-
       - name: Log build trigger reason
         run: |
           if [ "${{ github.event_name }}" == "schedule" ]; then
@@ -387,9 +422,10 @@ jobs:
   # Build images on ARM runner
   build-arm:
     runs-on: ubuntu-24.04-arm # ARM-specific runner
-    # Only run if it's not a scheduled run, OR if it's scheduled and base image updated
-    if: github.event_name != 'schedule' || needs.check-base-image.outputs.should_build == 'true'
-    needs: [check-base-image]
+    if: needs.check-base-image.outputs.should_build == 'true'
+    needs: [check-base-image, smoke-test]
+    env:
+      SQUID_VERSION: ${{ needs.check-base-image.outputs.squid_version }}
     permissions:
       contents: read
       packages: write
@@ -404,16 +440,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5.2.0
         
-      - name: Set Environment
-        uses: c-py/action-dotenv-to-setenv@925b5d99a3f1e4bd7b4e9928be4e2491e29891d9 # v5
-        id: source-env
-        with:
-          env-file: env/.env
-          
-      - name: Echo Squid Version from env file
-        run: | 
-          echo ${{ steps.source-env.outputs.squid_version }} >> "$GITHUB_ENV"
-
       - name: Log build trigger reason
         run: |
           if [ "${{ github.event_name }}" == "schedule" ]; then
@@ -519,20 +545,12 @@ jobs:
     permissions:
       contents: read
       packages: write
-    if: github.event_name != 'pull_request' && (github.event_name != 'schedule' || needs.check-base-image.outputs.should_build == 'true')
+    if: github.event_name != 'pull_request' && needs.check-base-image.outputs.should_build == 'true'
+    env:
+      SQUID_VERSION: ${{ needs.check-base-image.outputs.squid_version }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5.2.0
-      
-      - name: Set Environment
-        uses: c-py/action-dotenv-to-setenv@925b5d99a3f1e4bd7b4e9928be4e2491e29891d9 # v5
-        id: source-env
-        with:
-          env-file: env/.env
-          
-      - name: Echo Squid Version from env file
-        run: | 
-          echo ${{ steps.source-env.outputs.squid_version }} >> "$GITHUB_ENV"
       
       - name: Download digests
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -620,10 +638,10 @@ jobs:
       actions: write   # Add this for variable updates
     if: >
       (github.event_name == 'schedule' || 
-       (github.event_name == 'workflow_dispatch' && inputs.update_digest == 'true')) &&
+       (github.event_name == 'workflow_dispatch' && inputs.update_digest)) &&
       needs.merge.result == 'success'
     steps:
-      - name: Update stored base image digests
+      - name: Update stored Alpine digest and Squid version
         run: |
           update_digest() {
             local var_name="$1"
@@ -651,14 +669,14 @@ jobs:
           }
   
           update_digest "ALPINE_DIGEST" "${{ vars.ALPINE_DIGEST }}" "${{ needs.check-base-image.outputs.alpine_digest }}"
-          update_digest "UBUNTU_DIGEST" "${{ vars.UBUNTU_DIGEST }}" "${{ needs.check-base-image.outputs.ubuntu_digest }}"
+          update_digest "SQUID_VERSION" "${{ vars.SQUID_VERSION }}" "${{ needs.check-base-image.outputs.squid_version }}"
         env:
           GITHUB_TOKEN: ${{ secrets.REPO_TOKEN }}
  
   # NEW: Build Summary
   build-summary:
     runs-on: ubuntu-latest
-    needs: [check-base-image, build-x86, build-arm, merge, security-scan, update-digest]
+    needs: [check-base-image, smoke-test, build-x86, build-arm, merge, security-scan, update-digest]
     if: always()
     steps:
       - name: Download Security Reports
@@ -778,24 +796,24 @@ jobs:
           echo "## 🚀 Build Summary" >> $GITHUB_STEP_SUMMARY
           echo "**Trigger:** ${{ github.event_name }}" >> $GITHUB_STEP_SUMMARY
           
-          if [ "${{ github.event_name }}" == "schedule" ]; then
-            if [ "${{ needs.check-base-image.outputs.should_build }}" == "true" ]; then
-              echo "**Status:** ✅ Alpine Linux updated - Build completed" >> $GITHUB_STEP_SUMMARY
-              echo "**Reason:** ${{ needs.check-base-image.outputs.update_reason }}" >> $GITHUB_STEP_SUMMARY
-              echo "**New Alpine Digest:** \`${{ needs.check-base-image.outputs.alpine_digest }}\`" >> $GITHUB_STEP_SUMMARY
-            else
-              echo "**Status:** ⏭️ No updates detected - Build skipped" >> $GITHUB_STEP_SUMMARY
-              echo "**Reason:** Alpine Linux digest unchanged" >> $GITHUB_STEP_SUMMARY
-            fi
+          echo "**Reason:** ${{ needs.check-base-image.outputs.update_reason }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Squid version:** \`${{ needs.check-base-image.outputs.squid_version }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "**Alpine digest:** \`${{ needs.check-base-image.outputs.alpine_digest }}\`" >> $GITHUB_STEP_SUMMARY
+
+          if [ "${{ needs.check-base-image.outputs.should_build }}" == "false" ]; then
+            echo "**Status:** ⏭️ No updates detected - Build skipped" >> $GITHUB_STEP_SUMMARY
+          elif [ "${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}" == "true" ]; then
+            echo "**Status:** ❌ Build failed" >> $GITHUB_STEP_SUMMARY
           else
             echo "**Status:** ✅ Build completed" >> $GITHUB_STEP_SUMMARY
-            echo "**Reason:** Code changes or manual trigger" >> $GITHUB_STEP_SUMMARY
           fi
-          
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "**Images Built:**" >> $GITHUB_STEP_SUMMARY
-          echo "- \`${{ env.REGISTRY_IMAGE }}:latest\`" >> $GITHUB_STEP_SUMMARY
-          echo "- \`${{ env.GHCR_IMAGE }}:latest\`" >> $GITHUB_STEP_SUMMARY
+
+          if [ "${{ needs.merge.result }}" == "success" ]; then
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "**Images Published:**" >> $GITHUB_STEP_SUMMARY
+            echo "- \`${{ env.REGISTRY_IMAGE }}:latest\`" >> $GITHUB_STEP_SUMMARY
+            echo "- \`${{ env.GHCR_IMAGE }}:latest\`" >> $GITHUB_STEP_SUMMARY
+          fi
           
           if [ "${{ needs.build-x86.result }}" == "success" ] && [ "${{ needs.build-arm.result }}" == "success" ]; then
             echo "" >> $GITHUB_STEP_SUMMARY
@@ -803,6 +821,12 @@ jobs:
             echo "- linux/amd64, linux/386, linux/riscv64, linux/ppc64le, linux/s390x" >> $GITHUB_STEP_SUMMARY
             echo "- linux/arm64/v8, linux/arm/v7, linux/arm/v6" >> $GITHUB_STEP_SUMMARY
           fi
+
+      - name: Fail if any job failed or was cancelled
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: |
+          echo "❌ At least one job failed or was cancelled" >&2
+          exit 1
 
   # NEW: Comprehensive Security Scanning Pipeline
   security-scan:
@@ -881,7 +905,7 @@ jobs:
       ######################
       - name: Grype Scan
         id: grype-scan
-        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
         with:
           image: ${{ env.REGISTRY_IMAGE }}:latest
           output-format: 'json'
@@ -935,7 +959,7 @@ jobs:
       # Upload SARIF to GitHub Security
       ######################
       - name: Upload Trivy SARIF to GitHub Security
-        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         if: always()
         with:
           sarif_file: trivy-results.sarif

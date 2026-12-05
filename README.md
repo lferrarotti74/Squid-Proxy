@@ -281,7 +281,8 @@ docker build -t squidproxy .
 - `CACHEBUST`: Force cache invalidation during build
 
 ```bash
-docker build --build-arg VERSION=6.1-r0 -t squidproxy .
+# Without VERSION, the latest Squid available in Alpine is installed
+docker build --build-arg VERSION="$(./scripts/resolve-squid-version.sh)" -t squidproxy .
 ```
 
 ## Documentation
