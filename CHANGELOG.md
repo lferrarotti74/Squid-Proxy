@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Improved project documentation structure
 - Enhanced security guidelines and best practices
+- The default configuration sets `shutdown_lifetime 5 seconds` (Squid default: 30), so the container can exit cleanly on `docker stop`. Connections still open after 5 seconds are cut off. Custom `squid.conf` files need this line to get the same behavior
 
 ### Security
 - Added comprehensive security policy and vulnerability reporting guidelines
