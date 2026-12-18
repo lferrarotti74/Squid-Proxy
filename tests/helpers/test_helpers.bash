@@ -47,7 +47,7 @@ run_squid_container_output() {
             squid $cmd &
             SQUID_PID=\$!
             sleep 1
-            kill \$SQUID_PID 2>/dev/null || true
+            kill -9 \$SQUID_PID 2>/dev/null || true
             wait \$SQUID_PID 2>/dev/null || true
         " 2>&1
     else
@@ -93,8 +93,7 @@ run_squid_daemon() {
 stop_squid_daemon() {
     local container_name="${1:-squid-test-daemon}"
     
-    docker stop "${container_name}" >/dev/null 2>&1 || true
-    docker rm "${container_name}" >/dev/null 2>&1 || true
+    docker rm -f "${container_name}" >/dev/null 2>&1 || true
     return 0
 }
 
@@ -210,16 +209,14 @@ cleanup_test_containers() {
     # Stop and remove containers matching pattern
     docker ps -a --format "{{.Names}}" | grep "${pattern}" | while read -r container_name; do
         if [[ -n "$container_name" && "$container_name" != "NAMES" ]]; then
-            docker stop "$container_name" >/dev/null 2>&1 || true
-            docker rm "$container_name" >/dev/null 2>&1 || true
+            docker rm -f "$container_name" >/dev/null 2>&1 || true
         fi
     done
     
     # Also cleanup any containers using our test image that might have random names
     docker ps -a --filter "ancestor=${TEST_IMAGE}" --format "{{.Names}}" | while read -r container_name; do
         if [[ -n "$container_name" && "$container_name" != "NAMES" ]]; then
-            docker stop "$container_name" >/dev/null 2>&1 || true
-            docker rm "$container_name" >/dev/null 2>&1 || true
+            docker rm -f "$container_name" >/dev/null 2>&1 || true
         fi
     done
     return 0
