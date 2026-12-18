@@ -127,6 +127,17 @@ The container comes with a basic configuration that:
 - Allows access from all clients (`http_access allow all`)
 - Disables caching (`cache deny all`)
 - Minimal logging for performance
+- Gives open connections 5 seconds to finish when stopping (`shutdown_lifetime 5 seconds`)
+
+### Stopping the Container
+On `docker stop`, Squid waits for `shutdown_lifetime` before exiting, so stopping takes about 5 seconds with the default configuration. Downloads and HTTPS tunnels still open after that are cut off.
+
+The container stop timeout must be longer than `shutdown_lifetime`, otherwise Squid is force-killed (exit code 137). Docker's default is 10 seconds. To allow more time for open connections, raise both values:
+
+- `shutdown_lifetime` in your `squid.conf`, for example `shutdown_lifetime 30 seconds`
+- the stop timeout: `docker stop -t 35 squid-proxy`, or `stop_grace_period: 35s` in Docker Compose
+
+A custom `squid.conf` replaces the default one. Without a `shutdown_lifetime` line, Squid waits 30 seconds, so add the line to your file.
 
 ### Custom Configuration
 To use your own configuration:

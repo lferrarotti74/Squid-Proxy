@@ -162,3 +162,18 @@ teardown() {
     # The test passes if we reach here without hanging
     print_success "Entrypoint handles configuration issues gracefully"
 }
+
+@test "Container should shut down cleanly on docker stop" {
+    run_squid_daemon "squid-shutdown-test"
+    wait_for_squid "squid-shutdown-test"
+
+    docker stop -t 10 squid-shutdown-test
+
+    run docker inspect --format '{{.State.ExitCode}}' squid-shutdown-test
+    docker rm -f squid-shutdown-test >/dev/null 2>&1 || true
+
+    # 137 would mean Squid was force-killed
+    [ "$output" = "0" ]
+
+    print_success "Container shuts down cleanly"
+}
