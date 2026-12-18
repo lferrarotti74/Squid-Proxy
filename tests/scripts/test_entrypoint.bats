@@ -75,8 +75,7 @@ teardown() {
     [[ "$output" =~ "squid" ]] || [[ "$output" =~ "cache" ]] || [[ "$output" =~ "ready" ]]
     
     # Cleanup
-    docker stop squid-entrypoint-test >/dev/null 2>&1 || true
-    docker rm squid-entrypoint-test >/dev/null 2>&1 || true
+    docker rm -f squid-entrypoint-test >/dev/null 2>&1 || true
     
     print_success "Container starts successfully with entrypoint script"
 }
@@ -127,7 +126,7 @@ teardown() {
     [[ "$output" =~ "Exited" ]]
     
     # Cleanup
-    docker rm squid-signal-test >/dev/null 2>&1 || true
+    docker rm -f squid-signal-test >/dev/null 2>&1 || true
     
     print_success "Container responds to signals correctly when started with entrypoint"
 }

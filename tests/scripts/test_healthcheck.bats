@@ -113,8 +113,7 @@ teardown() {
     [[ "$output" =~ "healthy" ]] || [[ "$output" =~ "starting" ]]
     
     # Cleanup
-    docker stop squid-docker-healthcheck-test >/dev/null 2>&1 || true
-    docker rm squid-docker-healthcheck-test >/dev/null 2>&1 || true
+    docker rm -f squid-docker-healthcheck-test >/dev/null 2>&1 || true
     
     print_success "Docker healthcheck integration works correctly"
 }

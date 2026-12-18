@@ -31,8 +31,7 @@ teardown() {
     [[ "$output" =~ "squid-test-startup" ]]
     
     # Cleanup
-    docker stop squid-test-startup >/dev/null 2>&1 || true
-    docker rm squid-test-startup >/dev/null 2>&1 || true
+    docker rm -f squid-test-startup >/dev/null 2>&1 || true
     
     print_success "Container starts and runs without errors"
 }
